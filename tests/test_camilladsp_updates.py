@@ -4,12 +4,13 @@ unlike those of the CamillaDspSpy which arrive before send returns.
 """
 import json
 import threading
+from typing import ClassVar
 
 import pytest
 from conftest import CapturingWsServer
 from twisted.internet import reactor
 
-from ezbeq.camilladsp import CamillaDsp, create_cfg_for_entry
+from ezbeq.camilladsp import CamillaDsp, CamillaDspClientFactory, create_cfg_for_entry
 from ezbeq.catalogue import CatalogueEntry
 
 FILTERS = [{'type': 'LowShelf', 'freq': 30.0, 'gain': 5.0, 'q': 0.7}]
@@ -37,12 +38,27 @@ class FakeCamillaDsp:
         self.sent: list = []
         self.send_threads: list[threading.Thread] = []
         self.device: CamillaDsp | None = None
+        self.connected = True
 
     def connect(self, ip: str, port: int, device: CamillaDsp):
         self.device = device
         return self
 
+    def disconnect(self):
+        self.connected = False
+        self.device.on_close('connection was closed uncleanly')
+
+    def reconnect(self):
+        """Including the reply to what the device asks for when the connection opens."""
+        self.connected = True
+        self.sent.clear()
+        self.device.on_open()
+        self.answer_get()
+        self.sent.clear()
+
     def send(self, msg: str):
+        if not self.connected:
+            raise ValueError(f'No devices connected, ignoring {msg}')
         self.send_threads.append(threading.current_thread())
         self.sent.append(json.loads(msg))
 
@@ -168,3 +184,52 @@ def test_load_into_dsp_without_filters_and_pipeline(device, dsp):
     names = [n for s in dsp.config['pipeline'] for n in s['names']]
     assert names
     assert set(names) == set(dsp.config['filters'])
+
+
+def test_client_forgets_closed_connection():
+    class Listener:
+        closed: ClassVar[list[str]] = []
+
+        def on_close(self, reason):
+            self.closed.append(reason)
+
+    factory = CamillaDspClientFactory(Listener(), 'ws://127.0.0.1:1234')
+    protocol = factory.buildProtocol(None)
+    factory.register(protocol)
+
+    protocol.onClose(False, 1006, 'gone')
+
+    assert Listener.closed == ['gone']
+    with pytest.raises(ValueError, match='No devices connected'):
+        factory.broadcast('"GetConfigJson"')
+
+
+def test_load_while_not_connected_is_refused_and_not_applied_later(device, dsp):
+    dsp.disconnect()
+    for _ in range(2):
+        with pytest.raises(ValueError, match='No devices connected'):
+            device.update(load('1'))
+    assert device.state().slot.last == 'ERROR'
+
+    dsp.reconnect()
+    assert dsp.loaded is None
+
+    device.update(load('2'))
+    dsp.answer_get()
+    dsp.answer_set()
+    assert device.state().slot.last == 'Film 2'
+
+
+@pytest.mark.parametrize('answered', [False, True], ids=['get', 'set'])
+def test_load_fails_if_the_connection_is_lost(device, dsp, answered):
+    device.update(load('1'))
+    if answered:
+        dsp.answer_get()
+    dsp.disconnect()
+    assert device.state().slot.last == 'ERROR'
+
+    dsp.reconnect()
+    device.update(load('2'))
+    dsp.answer_get()
+    dsp.answer_set()
+    assert device.state().slot.last == 'Film 2'

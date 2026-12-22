@@ -267,19 +267,28 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
 
         return self._hydrate_cache_broadcast(__do_it)
 
-    def __update_channel_levels(
-            self, values: dict[int, dict], on_complete: Callable[[bool], None]
-    ):
-        if self.__config_updater is None:
-            logger.info(f"Sending {len(values)} level changes")
-            self.__config_updater = UpdateGain(
-                values, self.ws_server, self.__ws_client, on_complete
-            )
-            self.__config_updater.send_get_config()
-        else:
+    def __start_update(self, updater: "UpdateConfig"):
+        if self.__config_updater is not None:
             raise ValueError(
                 f"Unable to load BEQ, config update already in progress for {self.__config_updater.name}"
             )
+        self.__config_updater = updater
+        try:
+            updater.send_get_config()
+        except Exception:
+            self.__config_updater = None
+            raise
+
+    def __fail_update(self, stage: str, payload):
+        updater, self.__config_updater = self.__config_updater, None
+        if updater is not None:
+            updater.failed(stage, payload)
+
+    def __update_channel_levels(
+            self, values: dict[int, dict], on_complete: Callable[[bool], None]
+    ):
+        logger.info(f"Sending {len(values)} level changes")
+        self.__start_update(UpdateGain(values, self.ws_server, self.__ws_client, on_complete))
 
     def __send_filter(
             self,
@@ -287,26 +296,13 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
             mv_adjust: float,
             on_complete: Callable[[bool], None],
     ):
-        if self.__config_updater is None:
-            if entry:
-                logger.info(
-                    f"Sending {len(entry.filters)} filters for {entry.formatted_title}"
-                )
-            else:
-                logger.info("Clearing filters")
-            self.__config_updater = LoadConfig(
-                entry,
-                self.__beq_channels,
-                mv_adjust,
-                self.ws_server,
-                self.__ws_client,
-                on_complete,
-            )
-            self.__config_updater.send_get_config()
+        if entry:
+            logger.info(f"Sending {len(entry.filters)} filters for {entry.formatted_title}")
         else:
-            raise ValueError(
-                f"Unable to load BEQ, config update already in progress for {self.__config_updater.name}"
-            )
+            logger.info("Clearing filters")
+        self.__start_update(
+            LoadConfig(entry, self.__beq_channels, mv_adjust, self.ws_server, self.__ws_client, on_complete)
+        )
 
     def __send_command(self, set_cmd: str, value: float | bool):
         logger.info(f"Sending command {set_cmd}: {value}")
@@ -415,6 +411,9 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
             json.dumps({"SetUpdateInterval": self.__levels_interval_ms})
         )
 
+    def on_close(self, reason: str | None):
+        self.__fail_update("Connection", reason or "closed")
+
     def on_get_config(self, config: dict):
         if config.get("result", None) == "Ok":
             new_config = json.loads(config["value"])
@@ -522,6 +521,8 @@ class CamillaDspProtocol(WebSocketClientProtocol):
             logger.info(f"Disconnected code: {code} reason: {reason}")
         else:
             logger.warning(f"UNCLEAN! Disconnected code: {code} reason: {reason}")
+        self.factory.unregister(self)
+        self.factory.listener.on_close(reason)
 
     def onMessage(self, payload, is_binary):
         if is_binary:
