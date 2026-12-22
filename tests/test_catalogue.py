@@ -272,6 +272,29 @@ class TestPruneEntries:
         cat._Catalogues__prune_entries('new-version')
         assert self._versions(cat, 'catalogue_meta') == {'new-version'}
 
+    @pytest.mark.parametrize('old_versions, expect_smaller', [(1, False), (4, True)])
+    def test_db_is_rebuilt_only_if_most_of_it_is_unused(self, tmp_path, old_versions, expect_smaller):
+        cat = make_catalogues(tmp_path)
+        write_catalogue_json(cat._Catalogues__catalogue_file,
+                             [dict(SAMPLE_ENTRIES[0], digest=f'{i}', overview='x' * 1000) for i in range(500)])
+        for v in ['new', 'recent', *(f'old-{i}' for i in range(old_versions))]:
+            cat._Catalogues__insert_catalogue(v)
+
+        def pages() -> int:
+            with db_ops(cat._Catalogues__db) as cur:
+                return cur.execute('pragma page_count').fetchone()[0]
+
+        with db_ops(cat._Catalogues__db) as cur:
+            cur.execute("UPDATE catalogue_entry SET loaded_at = 0 WHERE version LIKE 'old-%'")
+        before = pages()
+        cat._Catalogues__prune_entries('new')
+
+        assert self._versions(cat, 'catalogue_entry') == {'new', 'recent'}
+        if expect_smaller:
+            assert pages() < before / 2
+        else:
+            assert pages() == before
+
 
 class TestPruneEntriesSafe:
 

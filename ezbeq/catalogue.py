@@ -680,12 +680,17 @@ class Catalogues:
             end = time.time()
             if entries_deleted or meta_deleted:
                 logger.info(f'Pruned {entries_deleted} entries and {meta_deleted} meta in {to_millis(before, end)}ms')
+            else:
+                logger.debug('Nothing to prune')
+            # the next catalogue reuses the free pages so only rebuild the db if it is much larger than it has to be
+            free_pages = cur.execute('pragma freelist_count;').fetchone()[0]
+            if free_pages * 2 > cur.execute('pragma page_count;').fetchone()[0]:
                 before = time.time()
+                # VACUUM writes a complete copy of the db to the temp store, that is too much for the memory of a Pi
+                cur.execute('pragma temp_store = file;')
                 cur.execute("VACUUM;")
                 after = time.time()
                 logger.info(f'Vacuumed DB in {to_millis(before, after)} ms')
-            else:
-                logger.debug('Nothing to prune')
 
     def refresh_if_stale(self):
         if not self.loaded or self.latest.stale:
