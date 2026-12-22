@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import threading
 from abc import ABC, abstractmethod
 from typing import ClassVar, Generic, TypeVar
 
@@ -417,6 +418,7 @@ class PersistentDevice(Device, ABC, Generic[T]):
         self.__file_name = os.path.join(cache_path, f'{name}.json')
         self.__hydrated = False
         self._current_state: T | None = None
+        self.__persist_lock = threading.Lock()
         self.__ws_server = ws_server
 
     @property
@@ -457,9 +459,15 @@ class PersistentDevice(Device, ABC, Generic[T]):
     def _persist(self):
         assert self._current_state, 'hydrate cannot return None'
         tmp = self.__file_name + '.tmp'
-        with open(tmp, 'w') as f:
-            json.dump(self._current_state.serialise(), f, sort_keys=True)
-        os.replace(tmp, self.__file_name)
+        try:
+            # callers are the request threads and, for devices which push their state, the reactor thread
+            with self.__persist_lock:
+                with open(tmp, 'w') as f:
+                    json.dump(self._current_state.serialise(), f, sort_keys=True)
+                os.replace(tmp, self.__file_name)
+        except OSError:
+            # this is only a cache, the operation which changed the state has been applied to the device already
+            logger.exception(f'Failed to write state to {self.__file_name}')
 
     def _broadcast(self):
         if self.ws_server:
