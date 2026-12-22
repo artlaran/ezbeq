@@ -495,3 +495,40 @@ def test_waiting_updates_fail_if_the_connection_is_not_restored(device, dsp, clo
     dsp.restore_connection()
     assert dsp.loaded is None
     assert_can_load(device, dsp, '3')
+
+
+def test_refresh_asks_the_dsp_for_volume_and_mute(device, dsp):
+    device.state(refresh=True)
+    assert dsp.take() == ['GetVolume', 'GetMute']
+    device.on_get_volume({'result': 'Ok', 'value': -10.5})
+    device.on_get_mute({'result': 'Ok', 'value': True})
+
+    assert device.state().master_volume == -10.5
+    assert device.state().mute is True
+    broadcast = json.loads(device.ws_server.take_messages()[-1])['data']
+    assert (broadcast['masterVolume'], broadcast['mute']) == (-10.5, True)
+
+    # e.g. a browser which opens the page, there is nothing to tell the others
+    device.state(refresh=True)
+    device.on_get_volume({'result': 'Ok', 'value': -10.5})
+    device.on_get_mute({'result': 'Ok', 'value': True})
+    assert not device.ws_server.take_messages()
+    assert device.state().mute is True
+
+
+def test_refresh_while_not_connected(device, dsp):
+    device.on_get_volume({'result': 'Ok', 'value': -10.5})
+    dsp.disconnect()
+
+    assert device.state(refresh=True).master_volume == -10.5
+
+
+def test_requested_volume_and_mute_are_always_sent(device, dsp):
+    # changed by something else in the meantime so what the device knows is out of date
+    assert device.state().master_volume == 0.0
+    assert device.state().mute is False
+
+    device.update({'mute': False, 'masterVolume': 0.0})
+
+    assert {'SetMute': False} in dsp.sent
+    assert {'SetVolume': 0.0} in dsp.sent

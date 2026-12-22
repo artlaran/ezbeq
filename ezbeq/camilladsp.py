@@ -167,8 +167,19 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         sched()
 
     def state(self, refresh: bool = False) -> CamillaDspState:
+        # nothing but this class writes the cached state so there is nothing to be gained from reading it again, the
+        # DSP on the other hand may have been changed by something else. Its reply is broadcast when it arrives.
         get_state = super().state
-        return run_in_reactor(lambda: get_state(refresh))
+
+        def __do_it() -> CamillaDspState:
+            if refresh:
+                try:
+                    self.__request_volume()
+                except ValueError as e:
+                    logger.warning(f"Unable to refresh {self.name} - {e}")
+            return get_state()
+
+        return run_in_reactor(__do_it)
 
     def _hydrate_cache_broadcast(self, func: Callable[[], R]) -> R:
         hydrate_cache_broadcast = super()._hydrate_cache_broadcast
@@ -263,15 +274,14 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
                                 ),
                             )
                             any_update = True
-            if "mute" in params and params["mute"] != self._current_state.mute:
-                if self._current_state.mute:
-                    self.unmute(None, None)
-                else:
+            # sent even if it looks like there is no change, the DSP may have been changed by something else
+            if "mute" in params:
+                if params["mute"]:
                     self.mute(None, None)
+                else:
+                    self.unmute(None, None)
                 any_update = True
-            if "masterVolume" in params and not math.isclose(
-                    params["masterVolume"], self._current_state.master_volume
-            ):
+            if "masterVolume" in params:
                 self.set_gain(None, None, params["masterVolume"])
                 any_update = True
             return any_update
@@ -474,14 +484,17 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
     def on_open(self):
         self.__replaced_config = None
         self.__ws_client.send(json.dumps("GetConfigJson"))
-        self.__ws_client.send(json.dumps("GetVolume"))
-        self.__ws_client.send(json.dumps("GetMute"))
+        self.__request_volume()
         self.__ws_client.send(
             json.dumps({"SetUpdateInterval": self.__levels_interval_ms})
         )
         # stops waiting for the connection if there are any
         self.__end_update()
         self.__start_next_update()
+
+    def __request_volume(self):
+        self.__ws_client.send(json.dumps("GetVolume"))
+        self.__ws_client.send(json.dumps("GetMute"))
 
     def on_close(self, reason: str | None):
         self.__on_connection_lost("Connection", reason or "closed")
@@ -538,7 +551,7 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         logger.warning(f"Received Reload {result}")
 
     def on_get_volume(self, msg):
-        if msg["result"] == "Ok":
+        if msg["result"] == "Ok" and msg["value"] != self.state().master_volume:
             def do_it():
                 self._current_state.master_volume = msg["value"]
 
@@ -559,7 +572,7 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
             logger.warning(f"Unsuccessful command {msg}")
 
     def on_get_mute(self, msg):
-        if msg["result"] == "Ok":
+        if msg["result"] == "Ok" and msg["value"] != self.state().mute:
             def do_it():
                 self._current_state.mute = msg["value"]
 
