@@ -532,3 +532,38 @@ def test_requested_volume_and_mute_are_always_sent(device, dsp):
 
     assert {'SetMute': False} in dsp.sent
     assert {'SetVolume': 0.0} in dsp.sent
+
+
+@pytest.fixture
+def levels_clients(device, monkeypatch):
+    clients = []
+    monkeypatch.setattr(device.ws_server, 'has_levels_client', lambda name: bool(clients), raising=False)
+    return clients
+
+
+def test_levels_are_requested_once_per_interval_for_all_clients(device, dsp, clock, levels_clients):
+    for i in range(3):
+        levels_clients.append(i)
+        device.start_broadcast_levels()
+    clock.pump([0.1] * 5)
+    assert dsp.take().count('GetPlaybackSignalRms') == 5
+
+    levels_clients.clear()
+    clock.pump([0.1] * 5)
+    assert not dsp.sent
+
+    levels_clients.append(1)
+    device.start_broadcast_levels()
+    clock.pump([0.1] * 5)
+    assert dsp.take().count('GetPlaybackSignalRms') == 5
+
+
+def test_levels_continue_after_the_connection_was_lost(device, dsp, clock, levels_clients):
+    levels_clients.append(1)
+    device.start_broadcast_levels()
+    dsp.disconnect()
+    clock.pump([0.1] * 5)
+
+    dsp.restore_connection()
+    clock.pump([0.1] * 5)
+    assert dsp.take().count('GetPlaybackSignalRms') == 5

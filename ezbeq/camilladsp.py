@@ -118,6 +118,7 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         self.__ws_client = cfg["make_wsclient"](self.__ip, self.__port, self)
         self.__playback_peak: list[float] = []
         self.__playback_rms: list[float] = []
+        self.__requesting_levels = False
         ws_server.factory.set_levels_provider(name, self.start_broadcast_levels)
 
     @property
@@ -160,11 +161,19 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
             return reactor.callLater(self.__levels_interval_ms / 1000.0, __send)
 
         def __send():
-            self.request_levels()
-            if self.ws_server.has_levels_client(self.name):
-                sched()
+            if not self.ws_server.has_levels_client(self.name):
+                self.__requesting_levels = False
+                return
+            try:
+                self.request_levels()
+            except ValueError as e:
+                logger.debug(f"No levels until connected again - {e}")
+            sched()
 
-        sched()
+        # called for each client but the levels are sent to all of them
+        if not self.__requesting_levels:
+            self.__requesting_levels = True
+            sched()
 
     def state(self, refresh: bool = False) -> CamillaDspState:
         # nothing but this class writes the cached state so there is nothing to be gained from reading it again, the
