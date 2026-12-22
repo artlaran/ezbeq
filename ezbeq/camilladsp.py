@@ -23,6 +23,9 @@ BEQ_FILTER_NAME_PATTERN = r"^BEQ_(Gain_\d+|\d+(?:_([a-zA-Z0-9]+))?)$"
 
 SLOT_ID = "CamillaDSP"
 
+# identifies the filters which belong to a catalogue entry
+ENTRY_DESCRIPTION_PREFIX = "ezbeq filter "
+
 NOP_LS = {
     'type': 'Lowshelf',
     'freq': 20.0,
@@ -495,9 +498,8 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
                     new_config = self.__current_config
                 self.current_config = new_config
                 if self.__config_updater is None:
-                    logger.info(
-                        f"Received new DSP config but nothing to load, ignoring {new_config}"
-                    )
+                    logger.info(f"Received new DSP config but nothing to load {new_config}")
+                    self.__clear_slot_if_not_loaded()
                 else:
                     self.__config_updater.on_get_config(new_config)
             except Exception as e:
@@ -506,6 +508,14 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         else:
             logger.warning(f"GetConfig failed :: {config}")
             self.__fail_update("GetConfig", config)
+
+    def __clear_slot_if_not_loaded(self):
+        """
+        The filters are gone if CamillaDSP has been restarted, or was given another config, since they were loaded.
+        """
+        if self._current_state.slot.last != "Empty" and not is_entry_loaded(self.__current_config):
+            logger.warning(f"{self._current_state.slot.last} is no longer loaded")
+            self._hydrate_cache_broadcast(self._current_state.slot.clear)
 
     def on_set_config(self, result: str):
         if self.__config_updater is None:
@@ -703,6 +713,13 @@ def get_stage_channels(stage: dict, beq_channels: list[int]) -> list[int]:
     return beq_channels if channels is None else channels
 
 
+def is_entry_loaded(cfg: dict) -> bool:
+    return any(
+        name.startswith("BEQ_") and (f.get("description") or "").startswith(ENTRY_DESCRIPTION_PREFIX)
+        for name, f in (cfg.get("filters") or {}).items()
+    )
+
+
 def create_cfg_for_entry(
         entry: CatalogueEntry | None,
         base_cfg: dict,
@@ -716,7 +733,7 @@ def create_cfg_for_entry(
 
     required_beq_filters = entry.filters if entry else []
     required_beq_filters = required_beq_filters + ([NOP_LS] * (10 - len(required_beq_filters)))
-    beq_filter_desc = f"ezbeq filter {entry.digest} - {entry.title}" if entry else "ezbeq default filter"
+    beq_filter_desc = f"{ENTRY_DESCRIPTION_PREFIX}{entry.digest} - {entry.title}" if entry else "ezbeq default filter"
 
     new_cfg_filters = new_cfg.get("filters") or {}
     new_cfg["filters"] = new_cfg_filters

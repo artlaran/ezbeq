@@ -418,9 +418,20 @@ def test_dsp_which_starts_again_has_nothing_loaded(device, dsp):
     dsp.config = before
     dsp.restore_connection()
 
+    assert device.state().slot.last == 'Empty'
+    assert device.state().slot.last_author is None
     device.update(gain(-2.0))
     dsp.answer_all()
     assert dsp.loaded is None
+
+
+def test_reconnect_keeps_what_is_loaded(device, dsp):
+    assert_can_load(device, dsp, '1')
+    dsp.disconnect()
+    dsp.restore_connection()
+
+    assert device.state().slot.last == 'Film 1'
+    assert device.state().slot.last_author == 'me'
 
 
 def test_failure_does_not_affect_the_update_which_is_waiting(device, dsp):
