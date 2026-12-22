@@ -1,0 +1,129 @@
+"""
+How CamillaDsp deals with a DSP which answers late, wrongly or not at all, the replies are under the control of the test
+unlike those of the CamillaDspSpy which arrive before send returns.
+"""
+import json
+import threading
+
+import pytest
+from conftest import CapturingWsServer
+from twisted.internet import reactor
+
+from ezbeq.camilladsp import CamillaDsp
+from ezbeq.catalogue import CatalogueEntry
+
+FILTERS = [{'type': 'LowShelf', 'freq': 30.0, 'gain': 5.0, 'q': 0.7}]
+
+
+class FakeCatalogue:
+
+    def __init__(self):
+        self.lookup_threads: list[threading.Thread] = []
+        self.__entries = {
+            f'{i}': CatalogueEntry(f'{i}', {'title': f'Film {i}', 'author': 'me', 'digest': f'd{i}', 'filters': FILTERS})
+            for i in range(1, 4)
+        }
+
+    def find(self, entry_id: str) -> CatalogueEntry | None:
+        self.lookup_threads.append(threading.current_thread())
+        return self.__entries.get(entry_id)
+
+
+class FakeCamillaDsp:
+    """The client the device talks to, holds on to what it has been sent until the test asks for it to be answered."""
+
+    def __init__(self):
+        self.config = {'filters': {}, 'pipeline': []}
+        self.sent: list = []
+        self.send_threads: list[threading.Thread] = []
+        self.device: CamillaDsp | None = None
+
+    def connect(self, ip: str, port: int, device: CamillaDsp):
+        self.device = device
+        return self
+
+    def send(self, msg: str):
+        self.send_threads.append(threading.current_thread())
+        self.sent.append(json.loads(msg))
+
+    def take(self) -> list:
+        sent, self.sent = self.sent, []
+        return sent
+
+    def answer_get(self, config: dict | None = None):
+        assert self.sent.pop(0) == 'GetConfigJson'
+        self.device.on_get_config({'result': 'Ok', 'value': json.dumps(self.config if config is None else config)})
+
+    def answer_set(self, result='Ok'):
+        config = json.loads(self.sent.pop(0)['SetConfigJson'])
+        if result == 'Ok':
+            self.config = config
+        self.device.on_set_config(result)
+
+    @property
+    def loaded(self) -> str | None:
+        """What the DSP is running according to the description ezbeq gives the filters."""
+        return self.config['filters'].get('BEQ_0', {}).get('description')
+
+
+@pytest.fixture
+def catalogue():
+    return FakeCatalogue()
+
+
+@pytest.fixture
+def dsp():
+    return FakeCamillaDsp()
+
+
+@pytest.fixture
+def device(tmp_path, dsp, catalogue):
+    cfg = {'ip': '127.0.0.1', 'port': 1234, 'channels': [0, 1], 'make_wsclient': dsp.connect}
+    return CamillaDsp('test', str(tmp_path), cfg, CapturingWsServer(), catalogue)
+
+
+def load(entry_id: str) -> dict:
+    return {'slots': [{'id': 'CamillaDSP', 'entry': entry_id}]}
+
+
+@pytest.fixture
+def reactor_thread(monkeypatch):
+    """Stands in for the reactor, runs whatever is handed to it via callFromThread in a thread of its own."""
+    from queue import SimpleQueue
+    calls = SimpleQueue()
+
+    def run():
+        while (call := calls.get()) is not None:
+            f, args, kwargs = call
+            f(*args, **kwargs)
+
+    thread = threading.Thread(target=run, daemon=True)
+    monkeypatch.setattr(reactor, 'running', True)
+    monkeypatch.setattr(reactor, 'callFromThread', lambda f, *args, **kwargs: calls.put((f, args, kwargs)))
+    monkeypatch.setattr('twisted.python.threadable.isInIOThread', lambda: threading.current_thread() is thread)
+    thread.start()
+    yield thread
+    calls.put(None)
+    thread.join(timeout=5)
+
+
+@pytest.mark.parametrize('operation', [
+    lambda d: d.update(load('1')),
+    lambda d: d.update({'mute': True, 'masterVolume': -10.0}),
+    lambda d: d.clear_filter('CamillaDSP'),
+    lambda d: d.mute(None, None),
+    lambda d: d.unmute(None, None),
+    lambda d: d.set_gain(None, None, -10.0),
+], ids=['load', 'update', 'clear', 'mute', 'unmute', 'set_gain'])
+def test_requests_are_sent_by_the_reactor_thread(device, dsp, catalogue, reactor_thread, operation):
+    operation(device)
+
+    assert dsp.sent
+    assert set(dsp.send_threads) == {reactor_thread}
+    # the database must not hold up the reactor
+    assert set(catalogue.lookup_threads) <= {threading.current_thread()}
+
+
+def test_failure_in_the_reactor_thread_is_raised_to_the_caller(device, reactor_thread):
+    with pytest.raises(ValueError, match='Invalid channel id'):
+        device.update({'slots': [{'id': 'CamillaDSP', 'gains': [{'id': '7', 'value': -1.0}]}]})

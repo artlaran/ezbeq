@@ -4,6 +4,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from typing import TypeVar
 
 from autobahn.exception import Disconnected
 from autobahn.twisted.websocket import (
@@ -29,6 +30,22 @@ NOP_LS = {
 }
 
 logger = logging.getLogger("ezbeq.camilladsp")
+
+R = TypeVar("R")
+
+
+def run_in_reactor(func: Callable[[], R]) -> R:
+    """
+    Runs func in the reactor thread and waits for it to complete. That is where the replies from the DSP arrive, so
+    nothing else can touch the state at the same time, and twisted transports must not be used by any other thread: a
+    write which overlaps with one by the reactor can be lost or stop the connection from sending anything ever again.
+    """
+    from twisted.internet import reactor, threads
+    from twisted.python.threadable import isInIOThread
+
+    if reactor.running and not isInIOThread():
+        return threads.blockingCallFromThread(reactor, func)
+    return func()
 
 
 class CamillaDspSlotState(SlotState):
@@ -138,6 +155,14 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
 
         sched()
 
+    def state(self, refresh: bool = False) -> CamillaDspState:
+        get_state = super().state
+        return run_in_reactor(lambda: get_state(refresh))
+
+    def _hydrate_cache_broadcast(self, func: Callable[[], R]) -> R:
+        hydrate_cache_broadcast = super()._hydrate_cache_broadcast
+        return run_in_reactor(lambda: hydrate_cache_broadcast(func))
+
     def _load_initial_state(self) -> CamillaDspState:
         return CamillaDspState(self.name)
 
@@ -162,6 +187,9 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         return self.__class__.__name__.lower()
 
     def update(self, params: dict) -> bool:
+        # looked up here to keep the database access out of the reactor thread
+        entries = {s["entry"]: self.__catalogue.find(s["entry"]) for s in params.get("slots", []) if s.get("entry")}
+
         def __do_it() -> bool:
             any_update = False
             if "slots" in params:
@@ -169,7 +197,7 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
                     if slot["id"] == SLOT_ID:
                         if "entry" in slot:
                             if slot["entry"]:
-                                match = self.__catalogue.find(slot["entry"])
+                                match = entries[slot["entry"]]
                                 if match:
                                     mv = 0.0
                                     if slot.get("gains"):
