@@ -7,6 +7,7 @@ import types
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import requests
 from pytest_httpserver import HTTPServer
 
 from ezbeq.catalogue import (
@@ -517,6 +518,23 @@ class TestDatabaseDownloader:
         downloader = DatabaseDownloader(f'http://{httpserver.host}:{httpserver.port}/',
                                         str(cached_db), str(cached_version))
         assert downloader.run() is False
+
+    @pytest.mark.parametrize('stalled', ['version.txt', 'database.json'])
+    def test_gives_up_if_the_server_does_not_answer(self, tmp_path, monkeypatch, stalled):
+        # reloads run in the thread pool which also handles the requests, once each thread waits for a server which
+        # never answers ezbeq doesn't answer any more either
+        timeouts = {}
+
+        def get(url, timeout=None, **kwargs):
+            timeouts[url.split('/')[-1]] = timeout
+            if url.endswith(stalled):
+                raise requests.exceptions.ReadTimeout(url)
+            return types.SimpleNamespace(status_code=200, text='1', content=b'[]')
+
+        monkeypatch.setattr(requests, 'get', get)
+        downloader = DatabaseDownloader('http://127.0.0.1/', str(tmp_path / 'database.json'), str(tmp_path / 'version.txt'))
+        assert downloader.run() is (stalled == 'version.txt')
+        assert timeouts == {'version.txt': 10, 'database.json': 60}
 
 
 class TestCatalogueSourcesDownloader:

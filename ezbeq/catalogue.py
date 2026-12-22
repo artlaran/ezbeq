@@ -1065,7 +1065,7 @@ class DatabaseDownloader:
         if remote_version is None or self.__cached_version is None or remote_version != self.__cached_version:
             logger.info(f"Reloading from {self.__db_url}")
             try:
-                r = requests.get(self.__db_url, allow_redirects=True)
+                r = requests.get(self.__db_url, allow_redirects=True, timeout=60)
                 if r.status_code == 200:
                     logger.info(f"Writing database to {self.__cached_db_file}")
                     with open(self.__cached_db_file, 'wb') as f:
@@ -1093,7 +1093,7 @@ class DatabaseDownloader:
         :return: the version, if any.
         '''
         try:
-            r = requests.get(self.__version_url, allow_redirects=True)
+            r = requests.get(self.__version_url, allow_redirects=True, timeout=10)
             if r.status_code == 200:
                 txt = r.text
                 return txt.strip() if txt else txt
