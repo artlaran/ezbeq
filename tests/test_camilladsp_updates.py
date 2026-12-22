@@ -9,8 +9,14 @@ from typing import ClassVar
 import pytest
 from conftest import CapturingWsServer
 from twisted.internet import reactor
+from twisted.internet.task import Clock
 
-from ezbeq.camilladsp import CamillaDsp, CamillaDspClientFactory, create_cfg_for_entry
+from ezbeq.camilladsp import (
+    UPDATE_TIMEOUT_SECONDS,
+    CamillaDsp,
+    CamillaDspClientFactory,
+    create_cfg_for_entry,
+)
 from ezbeq.catalogue import CatalogueEntry
 
 FILTERS = [{'type': 'LowShelf', 'freq': 30.0, 'gain': 5.0, 'q': 0.7}]
@@ -49,6 +55,10 @@ class FakeCamillaDsp:
         self.device.on_close('connection was closed uncleanly')
 
     def reconnect(self):
+        """The device asks for a new connection."""
+        self.disconnect()
+
+    def restore_connection(self):
         """Including the reply to what the device asks for when the connection opens."""
         self.connected = True
         self.sent.clear()
@@ -82,6 +92,13 @@ class FakeCamillaDsp:
         return self.config['filters'].get('BEQ_0', {}).get('description')
 
 
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(reactor, 'callLater', clock.callLater)
+    return clock
+
+
 @pytest.fixture
 def catalogue():
     return FakeCatalogue()
@@ -100,6 +117,14 @@ def device(tmp_path, dsp, catalogue):
 
 def load(entry_id: str) -> dict:
     return {'slots': [{'id': 'CamillaDSP', 'entry': entry_id}]}
+
+
+def assert_can_load(device: CamillaDsp, dsp: FakeCamillaDsp, entry_id: str):
+    device.update(load(entry_id))
+    dsp.answer_get()
+    dsp.answer_set()
+    assert device.state().slot.last == f'Film {entry_id}'
+    assert dsp.loaded == f'ezbeq filter d{entry_id} - Film {entry_id}'
 
 
 @pytest.fixture
@@ -211,13 +236,10 @@ def test_load_while_not_connected_is_refused_and_not_applied_later(device, dsp):
             device.update(load('1'))
     assert device.state().slot.last == 'ERROR'
 
-    dsp.reconnect()
+    dsp.restore_connection()
     assert dsp.loaded is None
 
-    device.update(load('2'))
-    dsp.answer_get()
-    dsp.answer_set()
-    assert device.state().slot.last == 'Film 2'
+    assert_can_load(device, dsp, '2')
 
 
 @pytest.mark.parametrize('answered', [False, True], ids=['get', 'set'])
@@ -228,8 +250,82 @@ def test_load_fails_if_the_connection_is_lost(device, dsp, answered):
     dsp.disconnect()
     assert device.state().slot.last == 'ERROR'
 
-    dsp.reconnect()
-    device.update(load('2'))
-    dsp.answer_get()
-    dsp.answer_set()
+    dsp.restore_connection()
+    assert_can_load(device, dsp, '2')
+
+
+@pytest.mark.parametrize('answered', [False, True], ids=['get', 'set'])
+def test_load_fails_if_the_reply_is_lost(device, dsp, clock, answered):
+    device.update(load('1'))
+    if answered:
+        dsp.answer_get()
+
+    clock.advance(UPDATE_TIMEOUT_SECONDS - 0.1)
+    assert device.state().slot.last == 'Loading'
+    assert dsp.connected
+    clock.advance(0.2)
+    assert device.state().slot.last == 'ERROR'
+    # otherwise the reply could still turn up and be taken for the reply to another request
+    assert not dsp.connected
+
+    dsp.restore_connection()
+    assert_can_load(device, dsp, '2')
+    clock.advance(UPDATE_TIMEOUT_SECONDS * 2)
     assert device.state().slot.last == 'Film 2'
+    assert dsp.connected
+
+
+@pytest.mark.parametrize('reply', [
+    {'result': {'ShutdownInProgressError': None}},
+    {'result': 'Ok', 'value': 'null'},
+    {'result': 'Ok', 'value': 'not json'},
+    {'result': 'Ok', 'value': json.dumps({'filters': {}, 'pipeline': [{'type': 'Filter'}]})},
+], ids=['error', 'no active config', 'invalid', 'unexpected content'])
+def test_load_fails_if_there_is_no_usable_config(device, dsp, clock, reply):
+    device.update(load('1'))
+    dsp.take()
+    device.on_get_config(reply)
+
+    assert device.state().slot.last == 'ERROR'
+    assert not dsp.sent
+    assert not clock.getDelayedCalls()
+    assert_can_load(device, dsp, '2')
+
+
+def test_load_fails_if_the_config_is_rejected(device, dsp, clock):
+    device.update(load('1'))
+    dsp.answer_get()
+    dsp.answer_set({'ConfigValidationError': 'no good'})
+
+    assert device.state().slot.last == 'ERROR'
+    assert not clock.getDelayedCalls()
+    assert_can_load(device, dsp, '2')
+
+
+def test_config_is_sent_once_if_load_arrives_while_connecting(device, dsp):
+    device.on_open()
+    device.update(load('1'))
+    assert [m for m in dsp.take() if m == 'GetConfigJson'] == ['GetConfigJson'] * 2
+
+    reply = {'result': 'Ok', 'value': json.dumps(dsp.config)}
+    device.on_get_config(reply)
+    device.on_get_config(reply)
+
+    # the reply to a 2nd one would be taken for the reply to whichever request is in progress by then
+    assert len(dsp.sent) == 1
+    dsp.answer_set()
+    assert device.state().slot.last == 'Film 1'
+
+
+def test_client_drops_connection_without_waiting_for_the_dsp(monkeypatch):
+    factory = CamillaDspClientFactory(None, 'ws://127.0.0.1:1234')
+    protocol = factory.buildProtocol(None)
+    dropped = []
+    monkeypatch.setattr(protocol, 'dropConnection', lambda abort: dropped.append(abort))
+    factory.register(protocol)
+
+    factory.drop_connections()
+
+    assert dropped == [True]
+    with pytest.raises(ValueError, match='No devices connected'):
+        factory.broadcast('"GetConfigJson"')

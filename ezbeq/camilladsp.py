@@ -12,6 +12,7 @@ from autobahn.twisted.websocket import (
     WebSocketClientProtocol,
     connectWS,
 )
+from twisted.internet.interfaces import IDelayedCall
 from twisted.internet.protocol import ReconnectingClientFactory
 
 from ezbeq.apis.ws import WsServer
@@ -28,6 +29,9 @@ NOP_LS = {
     'gain': 0.0,
     'q': 1.0,
 }
+
+# how long the DSP has to complete an update, it normally takes a few ms
+UPDATE_TIMEOUT_SECONDS = 10
 
 logger = logging.getLogger("ezbeq.camilladsp")
 
@@ -102,6 +106,7 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         self.__current_config: dict = {}
         self.__levels_interval_ms = round(1000.0 / float(cfg.get("levelsFps", 10)))
         self.__config_updater: UpdateConfig | None = None
+        self.__update_timeout: IDelayedCall | None = None
         if not self.__beq_channels:
             raise ValueError(f'No channels supplied for CamillaDSP {name} - {self.__ip}:{self.__port}')
         self.__ws_client = cfg["make_wsclient"](self.__ip, self.__port, self)
@@ -272,17 +277,36 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
             raise ValueError(
                 f"Unable to load BEQ, config update already in progress for {self.__config_updater.name}"
             )
+        from twisted.internet import reactor
+
         self.__config_updater = updater
+        self.__update_timeout = reactor.callLater(UPDATE_TIMEOUT_SECONDS, self.__on_update_timeout)
         try:
             updater.send_get_config()
         except Exception:
-            self.__config_updater = None
+            self.__end_update()
             raise
 
-    def __fail_update(self, stage: str, payload):
+    def __end_update(self) -> "UpdateConfig | None":
+        """
+        :return: the update that was in progress, it no longer is so that nothing its callbacks do can block others.
+        """
         updater, self.__config_updater = self.__config_updater, None
+        timeout, self.__update_timeout = self.__update_timeout, None
+        if timeout is not None and timeout.active():
+            timeout.cancel()
+        return updater
+
+    def __fail_update(self, stage: str, payload):
+        updater = self.__end_update()
         if updater is not None:
             updater.failed(stage, payload)
+
+    def __on_update_timeout(self):
+        # replies don't say which request they belong to so the missing one would be taken for the reply to the next
+        # request if it did arrive after all, only a new connection rules that out
+        self.__ws_client.reconnect()
+        self.__fail_update("Update", f"no reply from CamillaDSP in {UPDATE_TIMEOUT_SECONDS}s")
 
     def __update_channel_levels(
             self, values: dict[int, dict], on_complete: Callable[[bool], None]
@@ -416,20 +440,23 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
 
     def on_get_config(self, config: dict):
         if config.get("result", None) == "Ok":
-            new_config = json.loads(config["value"])
-            self.current_config = new_config
-            if self.__config_updater is None:
-                logger.info(
-                    f"Received new DSP config but nothing to load, ignoring {new_config}"
-                )
-            else:
-                self.__config_updater.on_get_config(new_config)
+            try:
+                new_config = json.loads(config["value"])
+                if new_config is None:
+                    raise ValueError("CamillaDSP has no active config")
+                self.current_config = new_config
+                if self.__config_updater is None:
+                    logger.info(
+                        f"Received new DSP config but nothing to load, ignoring {new_config}"
+                    )
+                else:
+                    self.__config_updater.on_get_config(new_config)
+            except Exception as e:
+                logger.exception("Unable to handle the DSP config")
+                self.__fail_update("GetConfig", str(e))
         else:
-            if self.__config_updater is not None:
-                self.__config_updater.failed("GetConfig", config)
-                self.__config_updater = None
-            else:
-                logger.warning(f"GetConfig failed :: {config}")
+            logger.warning(f"GetConfig failed :: {config}")
+            self.__fail_update("GetConfig", config)
 
     def on_set_config(self, result: str):
         if self.__config_updater is None:
@@ -439,10 +466,9 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         else:
             if result == "Ok":
                 logger.info("SetConfigJson accepted")
-                self.current_config = self.__config_updater.on_set_config()
+                self.current_config = self.__end_update().on_set_config()
             else:
-                self.__config_updater.failed("SetConfig", result)
-            self.__config_updater = None
+                self.__fail_update("SetConfig", result)
 
     @staticmethod
     def on_reload(result: str):
@@ -500,6 +526,9 @@ class CamillaDspClient:
     def send(self, msg: str):
         self.__factory.broadcast(msg)
 
+    def reconnect(self):
+        self.__factory.drop_connections()
+
 
 class CamillaDspProtocol(WebSocketClientProtocol):
     # do_send = None
@@ -512,6 +541,7 @@ class CamillaDspProtocol(WebSocketClientProtocol):
 
     def onOpen(self):
         logger.info("Connected to CAMILLADSP")
+        self.factory.resetDelay()
         self.factory.register(self)
         self.factory.listener.on_open()
 
@@ -587,6 +617,13 @@ class CamillaDspClientFactory(WebSocketClientFactory, ReconnectingClientFactory)
             self.__clients.remove(client)
         else:
             logger.info(f"Ignoring unregistered device {client.peer}")
+
+    def drop_connections(self):
+        for c in list(self.__clients):
+            logger.warning(f"Dropping connection to {c.peer}")
+            self.unregister(c)
+            # there is no point in a closing handshake with a peer which doesn't answer
+            c.dropConnection(abort=True)
 
     def broadcast(self, msg):
         if self.__clients:
@@ -814,6 +851,9 @@ class UpdateConfig:
         return self.__name
 
     def on_get_config(self, cfg: dict):
+        if self.__dsp_config is not None:
+            logger.info(f"[{self.__name}] Ignoring DSP config, SetConfigJson has been sent already")
+            return
         logger.info(f"[{self.__name}] Received new DSP config {cfg}")
         self.__dsp_config = cfg
         self.__do_set_config()
