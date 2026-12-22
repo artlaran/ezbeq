@@ -86,6 +86,21 @@ class FakeCamillaDsp:
             self.config = config
         self.device.on_set_config(result)
 
+    def answer_all(self) -> int:
+        """
+        :return: how many times the config was changed.
+        """
+        count = 0
+        while self.sent:
+            if self.sent[0] == 'GetConfigJson':
+                self.answer_get()
+            elif 'SetConfigJson' in self.sent[0]:
+                self.answer_set()
+                count += 1
+            else:
+                self.sent.pop(0)
+        return count
+
     @property
     def loaded(self) -> str | None:
         """What the DSP is running according to the description ezbeq gives the filters."""
@@ -117,6 +132,10 @@ def device(tmp_path, dsp, catalogue):
 
 def load(entry_id: str) -> dict:
     return {'slots': [{'id': 'CamillaDSP', 'entry': entry_id}]}
+
+
+def gain(value: float, channel: int = 0) -> dict:
+    return {'slots': [{'id': 'CamillaDSP', 'gains': [{'id': f'{channel}', 'value': value}]}]}
 
 
 def assert_can_load(device: CamillaDsp, dsp: FakeCamillaDsp, entry_id: str):
@@ -329,3 +348,139 @@ def test_client_drops_connection_without_waiting_for_the_dsp(monkeypatch):
     assert dropped == [True]
     with pytest.raises(ValueError, match='No devices connected'):
         factory.broadcast('"GetConfigJson"')
+
+
+def test_overlapping_loads_are_applied_one_after_the_other(device, dsp):
+    device.update(load('1'))
+    device.update(load('2'))
+    assert dsp.sent == ['GetConfigJson']
+    dsp.answer_get()
+    dsp.answer_set()
+    # still loading as far as the user is concerned
+    assert device.state().slot.last == 'Loading'
+
+    assert dsp.answer_all() == 1
+    assert device.state().slot.last == 'Film 2'
+    assert dsp.loaded == 'ezbeq filter d2 - Film 2'
+
+
+def test_clear_during_load(device, dsp):
+    device.update(load('1'))
+    device.clear_filter('CamillaDSP')
+    dsp.answer_all()
+
+    assert device.state().slot.last == 'Empty'
+    assert dsp.loaded == 'ezbeq default filter'
+
+
+def test_only_the_last_of_many_waiting_loads_is_applied(device, dsp):
+    for i in ('1', '2', '3', '1', '2', '3'):
+        device.update(load(i))
+
+    assert dsp.answer_all() == 2
+    assert device.state().slot.last == 'Film 3'
+    assert dsp.loaded == 'ezbeq filter d3 - Film 3'
+
+
+def test_gain_changes_during_load_are_applied_after_it(device, dsp):
+    device.update(load('1'))
+    device.update(gain(-2.0))
+    device.update(gain(-3.0, channel=1))
+    dsp.answer_all()
+
+    assert device.state().slot.last == 'Film 1'
+    assert device.state().slot.gains == [{'id': 0, 'value': -2.0}, {'id': 1, 'value': -3.0}]
+    assert dsp.loaded == 'ezbeq filter d1 - Film 1'
+    assert [dsp.config['filters'][f'BEQ_Gain_{c}']['parameters']['gain'] for c in (0, 1)] == [-2.0, -3.0]
+
+
+def test_gain_change_does_not_revert_a_load_which_is_yet_to_be_applied(device, dsp):
+    # CamillaDSP confirms SetConfigJson and then applies it, GetConfigJson returns the previous config until it has
+    before = dsp.config
+    device.update(load('1'))
+    dsp.answer_get()
+    dsp.answer_set()
+
+    device.update(gain(-2.0))
+    dsp.answer_get(before)
+    dsp.answer_set()
+
+    assert dsp.loaded == 'ezbeq filter d1 - Film 1'
+    assert dsp.config['filters']['BEQ_Gain_0']['parameters']['gain'] == -2.0
+    assert device.state().slot.gains == [{'id': 0, 'value': -2.0}, {'id': 1, 'value': 0.0}]
+
+
+def test_dsp_which_starts_again_has_nothing_loaded(device, dsp):
+    before = dsp.config
+    assert_can_load(device, dsp, '1')
+
+    dsp.disconnect()
+    dsp.config = before
+    dsp.restore_connection()
+
+    device.update(gain(-2.0))
+    dsp.answer_all()
+    assert dsp.loaded is None
+
+
+def test_failure_does_not_affect_the_update_which_is_waiting(device, dsp):
+    device.update(load('1'))
+    device.update(load('2'))
+    dsp.answer_get()
+    dsp.answer_set({'ConfigValidationError': 'no good'})
+    assert device.state().slot.last == 'Loading'
+
+    dsp.answer_all()
+    assert device.state().slot.last == 'Film 2'
+
+
+@pytest.mark.parametrize('lose_connection', [
+    lambda dsp, clock: dsp.disconnect(),
+    lambda dsp, clock: clock.advance(UPDATE_TIMEOUT_SECONDS + 0.1)
+], ids=['disconnected', 'lost reply'])
+def test_waiting_clear_is_applied_once_connected_again(device, dsp, clock, lose_connection):
+    assert_can_load(device, dsp, '1')
+    device.update(load('2'))
+    device.clear_filter('CamillaDSP')
+    lose_connection(dsp, clock)
+    assert not dsp.connected
+
+    dsp.connected = True
+    dsp.sent.clear()
+    device.on_open()
+    dsp.answer_all()
+    assert dsp.loaded == 'ezbeq default filter'
+    assert device.state().slot.last == 'Empty'
+    assert not clock.getDelayedCalls()
+
+
+def test_load_joins_those_which_wait_for_the_connection(device, dsp, clock):
+    device.update(load('1'))
+    device.update(load('2'))
+    dsp.disconnect()
+    clock.advance(UPDATE_TIMEOUT_SECONDS / 2)
+    device.update(load('3'))
+
+    dsp.connected = True
+    device.on_open()
+    assert dsp.answer_all() == 1
+    assert device.state().slot.last == 'Film 3'
+    # i.e. nothing is left over which could interfere with the next one
+    assert not clock.getDelayedCalls()
+
+
+def test_waiting_updates_fail_if_the_connection_is_not_restored(device, dsp, clock):
+    device.update(load('1'))
+    device.update(load('2'))
+    device.update(gain(-1.0))
+    dsp.disconnect()
+    clock.advance(UPDATE_TIMEOUT_SECONDS / 2)
+    # e.g. a handshake which failed
+    device.on_close('not connected')
+    clock.advance(UPDATE_TIMEOUT_SECONDS / 2)
+    assert device.state().slot.last == 'ERROR'
+    assert not clock.getDelayedCalls()
+
+    dsp.restore_connection()
+    assert dsp.loaded is None
+    assert_can_load(device, dsp, '3')

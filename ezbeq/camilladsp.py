@@ -2,7 +2,7 @@ import json
 import logging
 import math
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable
 from typing import TypeVar
 
@@ -104,9 +104,12 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         self.__port: int = cfg["port"]
         self.__beq_channels: list[int] = [int(c) for c in cfg.get("channels", [])]
         self.__current_config: dict = {}
+        # what the DSP was running before the last update
+        self.__replaced_config: dict | None = None
         self.__levels_interval_ms = round(1000.0 / float(cfg.get("levelsFps", 10)))
         self.__config_updater: UpdateConfig | None = None
         self.__update_timeout: IDelayedCall | None = None
+        self.__pending_updates: deque[UpdateConfig] = deque()
         if not self.__beq_channels:
             raise ValueError(f'No channels supplied for CamillaDSP {name} - {self.__ip}:{self.__port}')
         self.__ws_client = cfg["make_wsclient"](self.__ip, self.__port, self)
@@ -272,11 +275,26 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
 
         return self._hydrate_cache_broadcast(__do_it)
 
+    def __submit_update(self, updater: "UpdateConfig"):
+        if self.__config_updater is None and not self.__pending_updates:
+            self.__start_update(updater)
+        else:
+            if isinstance(updater, LoadConfig):
+                # it sets the filters, gains and mutes so whatever is still waiting makes no difference any more
+                self.__pending_updates.clear()
+            logger.info(f"{updater.name} has to wait")
+            self.__pending_updates.append(updater)
+
+    def __start_next_update(self):
+        if self.__config_updater is None and self.__pending_updates:
+            updater = self.__pending_updates.popleft()
+            try:
+                self.__start_update(updater)
+            except Exception as e:
+                logger.exception(f"Unable to start {updater.name}")
+                updater.failed("GetConfig", str(e))
+
     def __start_update(self, updater: "UpdateConfig"):
-        if self.__config_updater is not None:
-            raise ValueError(
-                f"Unable to load BEQ, config update already in progress for {self.__config_updater.name}"
-            )
         from twisted.internet import reactor
 
         self.__config_updater = updater
@@ -299,20 +317,40 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
 
     def __fail_update(self, stage: str, payload):
         updater = self.__end_update()
-        if updater is not None:
+        try:
+            if updater is not None:
+                updater.failed(stage, payload)
+        finally:
+            self.__start_next_update()
+
+    def __on_connection_lost(self, stage: str, payload):
+        """
+        The update in progress has failed but those waiting for it are still wanted, they start once connected again.
+        """
+        if self.__config_updater is not None:
+            updater = self.__end_update()
+            if self.__pending_updates:
+                from twisted.internet import reactor
+                self.__update_timeout = reactor.callLater(UPDATE_TIMEOUT_SECONDS, self.__on_update_timeout)
             updater.failed(stage, payload)
 
     def __on_update_timeout(self):
-        # replies don't say which request they belong to so the missing one would be taken for the reply to the next
-        # request if it did arrive after all, only a new connection rules that out
-        self.__ws_client.reconnect()
-        self.__fail_update("Update", f"no reply from CamillaDSP in {UPDATE_TIMEOUT_SECONDS}s")
+        if self.__config_updater is not None:
+            # replies don't say which request they belong to so the missing one would be taken for the reply to the next
+            # request if it did arrive after all, only a new connection rules that out
+            self.__ws_client.reconnect()
+            self.__on_connection_lost("Update", f"no reply from CamillaDSP in {UPDATE_TIMEOUT_SECONDS}s")
+        else:
+            pending = list(self.__pending_updates)
+            self.__pending_updates.clear()
+            for updater in pending:
+                updater.failed("Connection", f"not connected to CamillaDSP for {UPDATE_TIMEOUT_SECONDS}s")
 
     def __update_channel_levels(
             self, values: dict[int, dict], on_complete: Callable[[bool], None]
     ):
         logger.info(f"Sending {len(values)} level changes")
-        self.__start_update(UpdateGain(values, self.ws_server, self.__ws_client, on_complete))
+        self.__submit_update(UpdateGain(values, self.ws_server, self.__ws_client, on_complete))
 
     def __send_filter(
             self,
@@ -324,7 +362,7 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
             logger.info(f"Sending {len(entry.filters)} filters for {entry.formatted_title}")
         else:
             logger.info("Clearing filters")
-        self.__start_update(
+        self.__submit_update(
             LoadConfig(entry, self.__beq_channels, mv_adjust, self.ws_server, self.__ws_client, on_complete)
         )
 
@@ -366,6 +404,9 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
             self._current_state.slot.last_author = None
 
             def completed(success: bool):
+                if any(isinstance(u, LoadConfig) for u in self.__pending_updates):
+                    # superseded, the slot is still loading as far as the user is concerned
+                    return
                 if success:
                     if entry:
                         self._current_state.slot.last = entry.formatted_title
@@ -428,15 +469,19 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         }
 
     def on_open(self):
+        self.__replaced_config = None
         self.__ws_client.send(json.dumps("GetConfigJson"))
         self.__ws_client.send(json.dumps("GetVolume"))
         self.__ws_client.send(json.dumps("GetMute"))
         self.__ws_client.send(
             json.dumps({"SetUpdateInterval": self.__levels_interval_ms})
         )
+        # stops waiting for the connection if there are any
+        self.__end_update()
+        self.__start_next_update()
 
     def on_close(self, reason: str | None):
-        self.__fail_update("Connection", reason or "closed")
+        self.__on_connection_lost("Connection", reason or "closed")
 
     def on_get_config(self, config: dict):
         if config.get("result", None) == "Ok":
@@ -444,6 +489,10 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
                 new_config = json.loads(config["value"])
                 if new_config is None:
                     raise ValueError("CamillaDSP has no active config")
+                if new_config == self.__replaced_config:
+                    # SetConfigJson is confirmed before it is applied, an update based on this would revert the last one
+                    logger.info("DSP has yet to apply the last update")
+                    new_config = self.__current_config
                 self.current_config = new_config
                 if self.__config_updater is None:
                     logger.info(
@@ -466,7 +515,11 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         else:
             if result == "Ok":
                 logger.info("SetConfigJson accepted")
-                self.current_config = self.__end_update().on_set_config()
+                self.__replaced_config = self.__current_config
+                try:
+                    self.current_config = self.__end_update().on_set_config()
+                finally:
+                    self.__start_next_update()
             else:
                 self.__fail_update("SetConfig", result)
 
