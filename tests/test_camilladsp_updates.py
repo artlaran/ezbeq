@@ -9,7 +9,7 @@ import pytest
 from conftest import CapturingWsServer
 from twisted.internet import reactor
 
-from ezbeq.camilladsp import CamillaDsp
+from ezbeq.camilladsp import CamillaDsp, create_cfg_for_entry
 from ezbeq.catalogue import CatalogueEntry
 
 FILTERS = [{'type': 'LowShelf', 'freq': 30.0, 'gain': 5.0, 'q': 0.7}]
@@ -127,3 +127,44 @@ def test_requests_are_sent_by_the_reactor_thread(device, dsp, catalogue, reactor
 def test_failure_in_the_reactor_thread_is_raised_to_the_caller(device, reactor_thread):
     with pytest.raises(ValueError, match='Invalid channel id'):
         device.update({'slots': [{'id': 'CamillaDSP', 'gains': [{'id': '7', 'value': -1.0}]}]})
+
+
+def test_filter_without_channels_applies_to_all_of_them(device, dsp, catalogue):
+    # CamillaDSP reports the channels as null if the pipeline step has none
+    dsp.config = create_cfg_for_entry(None, {'filters': {}, 'pipeline': []}, [0, 1], 0.0, False)
+    beq = dsp.config['pipeline'][-1]
+    assert 'BEQ_0' in beq['names']
+    beq['channels'] = None
+    names = [s['names'] for s in dsp.config['pipeline']]
+
+    device.update(load('1'))
+    dsp.answer_get()
+    dsp.answer_set()
+
+    assert device.state().slot.last == 'Film 1'
+    assert dsp.loaded == 'ezbeq filter d1 - Film 1'
+    # i.e. it recognises that the filters are there already
+    assert [s['names'] for s in dsp.config['pipeline']] == names
+
+
+def test_gain_filter_without_channels_applies_to_all_of_them(device, dsp):
+    gain = {'type': 'Gain', 'parameters': {'gain': -3.0, 'inverted': False, 'mute': True}}
+    device.on_get_config({'result': 'Ok', 'value': json.dumps(
+        {'filters': {'BEQ_Gain_0': gain}, 'pipeline': [{'type': 'Filter', 'channels': None, 'names': ['BEQ_Gain_0']}]}
+    )})
+
+    assert device.state().slot.gains == [{'id': 0, 'value': -3.0}, {'id': 1, 'value': -3.0}]
+    assert device.state().slot.mutes == [{'id': 0, 'value': True}, {'id': 1, 'value': True}]
+
+
+def test_load_into_dsp_without_filters_and_pipeline(device, dsp):
+    # what CamillaDSP reports for a config which has just the devices section
+    dsp.config = {'devices': {}, 'filters': None, 'mixers': None, 'pipeline': None}
+
+    device.update(load('1'))
+    dsp.answer_get()
+    dsp.answer_set()
+
+    names = [n for s in dsp.config['pipeline'] for n in s['names']]
+    assert names
+    assert set(names) == set(dsp.config['filters'])

@@ -118,15 +118,15 @@ class CamillaDsp(PersistentDevice[CamillaDspState]):
         self.__current_config = cfg
 
         def upd():
-            pipeline = cfg.get("pipeline", [])
-            filters = cfg.get("filters", {})
+            pipeline = cfg.get("pipeline")
+            filters = cfg.get("filters")
             if pipeline:
                 gains = [{"id": c, "value": 0.0} for c in self.__beq_channels]
                 mutes = [{"id": c, "value": False} for c in self.__beq_channels]
                 for stage in pipeline:
                     if stage["type"] == "Filter":
                         gain_filters = [n for n in stage["names"] if n.startswith("BEQ_Gain")]
-                        gain_channels = stage["channels"]
+                        gain_channels = get_stage_channels(stage, self.__beq_channels)
                         for gain_filter in gain_filters:
                             f = filters[gain_filter]
                             if f["type"] == "Gain":
@@ -603,6 +603,15 @@ class CamillaDspClientFactory(WebSocketClientFactory, ReconnectingClientFactory)
             raise ValueError(f"No devices connected, ignoring {msg}")
 
 
+def get_stage_channels(stage: dict, beq_channels: list[int]) -> list[int]:
+    """
+    CamillaDSP applies a filter which has no channels to all of them. It includes everything which is optional, and not
+    set, in the config it reports as null.
+    """
+    channels = stage.get("channels")
+    return beq_channels if channels is None else channels
+
+
 def create_cfg_for_entry(
         entry: CatalogueEntry | None,
         base_cfg: dict,
@@ -618,7 +627,7 @@ def create_cfg_for_entry(
     required_beq_filters = required_beq_filters + ([NOP_LS] * (10 - len(required_beq_filters)))
     beq_filter_desc = f"ezbeq filter {entry.digest} - {entry.title}" if entry else "ezbeq default filter"
 
-    new_cfg_filters = new_cfg.get("filters", {})
+    new_cfg_filters = new_cfg.get("filters") or {}
     new_cfg["filters"] = new_cfg_filters
 
     gain_filter_names_by_channel = {}
@@ -658,19 +667,20 @@ def create_cfg_for_entry(
             }
         beq_filter_names.append(name)
 
-    new_cfg_pipeline = new_cfg.get("pipeline", [])
+    new_cfg_pipeline = new_cfg.get("pipeline") or []
     new_cfg["pipeline"] = new_cfg_pipeline
 
     gain_channels_matched = []
     beq_filters_matched_by_channel = defaultdict(set)
     for f in new_cfg_pipeline:
         if f["type"] == "Filter":
+            stage_channels = get_stage_channels(f, beq_channels)
             for gain_channel, gain_filter_name in gain_filter_names_by_channel.items():
-                if gain_channel in f["channels"] and gain_filter_name in f["names"]:
+                if gain_channel in stage_channels and gain_filter_name in f["names"]:
                     gain_channels_matched.append(gain_channel)
             for beq_filter_name in beq_filter_names:
                 if beq_filter_name in f["names"]:
-                    for c in f["channels"]:
+                    for c in stage_channels:
                         beq_filters_matched_by_channel[c].add(beq_filter_name)
 
     for gain_channel in gain_channels_matched:
@@ -725,7 +735,7 @@ def create_cfg_for_gains(values: dict[int, dict], base_cfg: dict) -> dict:
     from copy import deepcopy
 
     new_cfg = deepcopy(base_cfg)
-    if "filters" not in new_cfg:
+    if not new_cfg.get("filters"):
         new_cfg["filters"] = {}
     for ch, v in values.items():
         gain_filter_name = f"BEQ_Gain_{ch}"
@@ -747,14 +757,14 @@ def create_cfg_for_gains(values: dict[int, dict], base_cfg: dict) -> dict:
             if "mute" in v:
                 gain_filter["parameters"]["mute"] = v["mute"]
 
-        if "pipeline" in new_cfg:
+        if new_cfg.get("pipeline") is not None:
             pipeline = new_cfg["pipeline"]
             empty_filter = {"type": "Filter", "names": [], "channels": [ch]}
             existing = next(
                 (
                     f
                     for f in pipeline
-                    if f["type"] == "Filter" and f["channels"] == [ch]
+                    if f["type"] == "Filter" and f.get("channels") == [ch]
                 ),
                 None,
             )
